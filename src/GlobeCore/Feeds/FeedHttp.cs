@@ -75,7 +75,8 @@ public sealed class FeedHttp : IDisposable
     /// <summary>
     /// Downloads bytes <paramref name="from"/> to <paramref name="toInclusive"/> of a file (a Range request). Only a 206 answer with
     /// exactly that many bytes is accepted: a 200 (the whole file) is refused before its body is read, as is a shorter or longer body
-    /// (at most one byte more than asked is read). Other statuses behave as for <see cref="GetBytesAsync(Uri, CancellationToken)"/>.
+    /// (a body that is too long is dropped at the read that goes past the length asked for, so up to one read buffer, 80 KB, more
+    /// can be downloaded). Other statuses behave as for <see cref="GetBytesAsync(Uri, CancellationToken)"/>.
     /// </summary>
     public async Task<byte[]> GetRangeAsync(Uri u, long from, long toInclusive, CancellationToken ct)
     {
