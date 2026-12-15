@@ -72,6 +72,24 @@ public sealed class FeedHttp : IDisposable
         return new ConditionalResponse(raw.NotModified, raw.Body, raw.ETag);
     }
 
+    /// <summary>
+    /// Downloads bytes <paramref name="from"/> to <paramref name="toInclusive"/> of a file (a Range request). Only a 206 answer with
+    /// exactly that many bytes is accepted: a 200 (the whole file) is refused before its body is read, as is a shorter or longer body
+    /// (at most one byte more than asked is read). Other statuses behave as for <see cref="GetBytesAsync(Uri, CancellationToken)"/>.
+    /// </summary>
+    public async Task<byte[]> GetRangeAsync(Uri u, long from, long toInclusive, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(from);
+        ArgumentOutOfRangeException.ThrowIfLessThan(toInclusive, from);
+        var raw = await SendRawAsync(u, () =>
+        {
+            var req = NewRequest(HttpMethod.Get, u, null);
+            req.Headers.Range = new RangeHeaderValue(from, toInclusive);
+            return req;
+        }, ct, allowNotModified: false, exactLength: toInclusive - from + 1).ConfigureAwait(false);
+        return raw.Body;
+    }
+
     /// <summary>POSTs an application/x-www-form-urlencoded body and returns the response text.</summary>
     public async Task<string> PostFormAsync(Uri u, IReadOnlyDictionary<string, string> form,
         AuthenticationHeaderValue? auth, CancellationToken ct)
@@ -100,7 +118,8 @@ public sealed class FeedHttp : IDisposable
 
     private sealed record RawResponse(bool NotModified, byte[] Body, string? ETag);
 
-    private async Task<RawResponse> SendRawAsync(Uri u, Func<HttpRequestMessage> makeRequest, CancellationToken ct, bool allowNotModified)
+    private async Task<RawResponse> SendRawAsync(Uri u, Func<HttpRequestMessage> makeRequest, CancellationToken ct, bool allowNotModified,
+        long? exactLength = null)
     {
         if (_pauses?.PausedUntil(u.Host) is { } until) throw new FeedBlockedException(u.Host, until);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -108,7 +127,7 @@ public sealed class FeedHttp : IDisposable
         try
         {
             using var req = makeRequest();
-            return await ReadAsync(req, cts.Token, allowNotModified).ConfigureAwait(false);
+            return await ReadAsync(req, cts.Token, allowNotModified, exactLength).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested && !ct.IsCancellationRequested)
         {
@@ -116,7 +135,7 @@ public sealed class FeedHttp : IDisposable
         }
     }
 
-    private async Task<RawResponse> ReadAsync(HttpRequestMessage req, CancellationToken ct, bool allowNotModified)
+    private async Task<RawResponse> ReadAsync(HttpRequestMessage req, CancellationToken ct, bool allowNotModified, long? exactLength)
     {
         using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         var host = req.RequestUri?.Host ?? "";
@@ -132,6 +151,9 @@ public sealed class FeedHttp : IDisposable
         if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new FeedAuthException(resp.StatusCode);
         resp.EnsureSuccessStatusCode();
+        // A range request must be answered with 206 before any of the body is read; a 200 would be the whole file.
+        if (exactLength is not null && resp.StatusCode != HttpStatusCode.PartialContent)
+            throw new HttpRequestException($"asked for part of a file, got HTTP {(int)resp.StatusCode}", null, resp.StatusCode);
         _pauses?.Cleared(host);
         await using var wire = new CountingStream(await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false),
             n => BytesReceived?.Invoke(n));
@@ -142,9 +164,13 @@ public sealed class FeedHttp : IDisposable
         // The cap is on the decompressed size: it is there to protect memory.
         while ((n = await s.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
         {
+            if (exactLength is { } want && ms.Length + n > want)
+                throw new HttpRequestException($"asked for {want} bytes, got more");
             if (ms.Length + n > _maxBytes) throw new HttpRequestException($"response larger than {_maxBytes / (1024.0 * 1024):0.###} MB");
             ms.Write(buf, 0, n);
         }
+        if (exactLength is { } need && ms.Length != need)
+            throw new HttpRequestException($"asked for {need} bytes, got {ms.Length}");
         return new RawResponse(false, ms.ToArray(), resp.Headers.ETag?.ToString());
     }
 
