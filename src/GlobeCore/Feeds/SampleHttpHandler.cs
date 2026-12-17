@@ -38,9 +38,25 @@ public sealed class SampleHttpHandler : HttpMessageHandler
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { RequestMessage = request });
         try
         {
+            var bytes = source();
+            if (request.Headers.Range?.Ranges.FirstOrDefault() is { } range)
+            {
+                // A range request is answered with 206 and that slice, like a real server (end clamped to the file; past the end is 416).
+                var from = range.From ?? Math.Max(0, bytes.Length - (range.To ?? 0));
+                var to = range.From is null ? bytes.Length - 1 : Math.Min(range.To ?? bytes.Length - 1, bytes.Length - 1);
+                if (from > to)
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable) { RequestMessage = request });
+                var part = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(bytes, (int)from, (int)(to - from + 1)),
+                    RequestMessage = request,
+                };
+                part.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, to, bytes.Length);
+                return Task.FromResult(part);
+            }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new ByteArrayContent(source()),
+                Content = new ByteArrayContent(bytes),
                 RequestMessage = request,
             });
         }

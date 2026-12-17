@@ -176,4 +176,72 @@ public sealed class FeedHttpTests
         Assert.Equal("dTpw", auth?.Parameter);
         Assert.Equal("grant_type=client_credentials", sent);
     }
+
+    private sealed class FailingBodyStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new InvalidOperationException("body was read");
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => throw new InvalidOperationException("body was read");
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => throw new InvalidOperationException("body was read");
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task RangeAsksForAndReturnsThePart()
+    {
+        string? range = null;
+        var handler = new FuncHandler((req, _) =>
+        {
+            range = req.Headers.Range?.ToString();
+            return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent([5, 6, 7, 8, 9]) };
+        });
+        using var http = new FeedHttp(TestUa, handler);
+        long total = 0;
+        http.BytesReceived += n => Interlocked.Add(ref total, n);
+        var got = await http.GetRangeAsync(new Uri("http://x/y"), 5, 9, CancellationToken.None);
+        Assert.Equal("bytes=5-9", range);
+        Assert.Equal(new byte[] { 5, 6, 7, 8, 9 }, got);
+        Assert.Equal(5, total);
+    }
+
+    [Fact]
+    public async Task RangeRefusesAFullAnswer()
+    {
+        var handler = new FuncHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new FailingBodyStream()) });
+        using var http = new FeedHttp(TestUa, handler);
+        await Assert.ThrowsAsync<HttpRequestException>(() => http.GetRangeAsync(new Uri("http://x/y"), 5, 9, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RangeRefusesAShortPart()
+    {
+        var handler = new FuncHandler((_, _) => new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent([5, 6, 7, 8]) });
+        using var http = new FeedHttp(TestUa, handler);
+        await Assert.ThrowsAsync<HttpRequestException>(() => http.GetRangeAsync(new Uri("http://x/y"), 5, 9, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RangeRefusesALongPart()
+    {
+        var handler = new FuncHandler((_, _) => new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(new byte[6]) });
+        using var http = new FeedHttp(TestUa, handler);
+        await Assert.ThrowsAsync<HttpRequestException>(() => http.GetRangeAsync(new Uri("http://x/y"), 5, 9, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task SampleHandlerServesRanges()
+    {
+        var h = new SampleHttpHandler();
+        h.MapText("http://a/", "0123456789");
+        using var http = new FeedHttp(TestUa, h);
+        Assert.Equal("234", Encoding.UTF8.GetString(await http.GetRangeAsync(new Uri("http://a/f"), 2, 4, CancellationToken.None)));
+        Assert.Equal("0123456789", await http.GetStringAsync(new Uri("http://a/f"), CancellationToken.None));
+    }
 }
