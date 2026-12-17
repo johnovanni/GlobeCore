@@ -112,6 +112,42 @@ public static class CloudLayer
         return total == 0 ? 0 : (double)black / total;
     }
 
+    /// <summary>The width in degrees of longitude of the slices <see cref="WorstBlackBand"/> looks at.</summary>
+    public const double BlackBandDeg = 2;
+
+    /// <summary>
+    /// The largest share of black pixels (as <see cref="BlackFraction"/> counts them, between 60°N and 60°S) in any
+    /// <see cref="BlackBandDeg"/>-wide slice of longitude. A finished day has only narrow gaps between passes, spread
+    /// around the world (at most 6% in any slice on 2026-12-15 and 16); a day whose last passes are not in yet has a
+    /// solid gap just east of the date line (63% in its worst 1° slice when fetched at 04:16 UTC the next day), which
+    /// is too narrow to push <see cref="BlackFraction"/> much above a finished day's.
+    /// </summary>
+    public static double WorstBlackBand(Bgra32Image viirs)
+    {
+        ArgumentNullException.ThrowIfNull(viirs);
+        int w = viirs.Width;
+        int bands = (int)Math.Ceiling(360 / BlackBandDeg);
+        var black = new long[bands];
+        var total = new long[bands];
+        var bandOf = new int[w];
+        for (int x = 0; x < w; x++) bandOf[x] = Math.Min(bands - 1, (int)((x + 0.5) / w * 360 / BlackBandDeg));
+        for (int y = 0; y < viirs.Height; y++)
+        {
+            double lat = 90 - (y + 0.5) / viirs.Height * 180;
+            if (Math.Abs(lat) > BlackLatitudeDeg) continue;
+            int i = y * w * 4;
+            for (int x = 0; x < w; x++, i += 4)
+            {
+                total[bandOf[x]]++;
+                if (Luma(viirs.Pixels[i + 2], viirs.Pixels[i + 1], viirs.Pixels[i]) < BlackLuma) black[bandOf[x]]++;
+            }
+        }
+        double worst = 0;
+        for (int b = 0; b < bands; b++)
+            if (total[b] > 0) worst = Math.Max(worst, (double)black[b] / total[b]);
+        return worst;
+    }
+
     private static double Luma(byte r, byte g, byte b) => (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
 
     /// <summary>(max − min) / max of the channels, 0 for black.</summary>
