@@ -91,6 +91,89 @@ public sealed class GibsCloudsFeedTests : IDisposable
     }
 
     [Fact]
+    public async Task FallsBackWhenYesterdayHasAGapAtTheDateLine()
+    {
+        // Under 5% black overall, so only the band check can catch it (seen 2026-12-17: 4.7% overall).
+        var gapFile = Path.Combine(_root, "gap.jpg");
+        await File.WriteAllBytesAsync(gapFile, DateLineGapJpeg());
+        Assert.True(CloudLayer.BlackFraction(Decode(DateLineGapJpeg())) < GibsCloudsFeed.MaxBlackFraction);
+        var handler = new SampleHttpHandler();
+        handler.Map(GibsCloudsFeed.UrlPrefix, SampleJpeg);
+        handler.Map(GibsCloudsFeed.RequestUri(new DateTime(2026, 11, 10)).ToString(), gapFile);
+        using var http = new FeedHttp(TestUa, handler);
+        var feed = new GibsCloudsFeed(http, CloudsDir, _clock, () => true, _log, Decode);
+        CloudImage? ready = null;
+        feed.ImageReady += (_, i) => ready = i;
+
+        await feed.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(new DateTime(2026, 11, 9), ready!.DateUtc);
+        Assert.False(File.Exists(Path.Combine(CloudsDir, "viirs_2026-11-10.jpg")));
+    }
+
+    [Fact]
+    public async Task ASavedImageWithAGapIsDownloadedAgain()
+    {
+        // Saved by an older version before NASA had finished the day.
+        var file = Path.Combine(CloudsDir, "viirs_2026-11-10.jpg");
+        await File.WriteAllBytesAsync(file, DateLineGapJpeg());
+        var feed = NewFeed();
+        CloudImage? ready = null;
+        feed.ImageReady += (_, i) => ready = i;
+
+        await feed.RunOnceAsync(CancellationToken.None);
+
+        Assert.Single(GetMaps);
+        Assert.Equal(new DateTime(2026, 11, 10), ready!.DateUtc);
+        Assert.Equal(await File.ReadAllBytesAsync(SampleJpeg), ready.Jpeg);
+        Assert.Equal(ready.Jpeg, await File.ReadAllBytesAsync(file));
+    }
+
+    [Fact]
+    public async Task ASavedDayBeforeWithAGapIsDownloadedAgain()
+    {
+        // Yesterday is not finished yet, and the day before was saved while it was not finished either.
+        var gapFile = Path.Combine(_root, "gap.jpg");
+        await File.WriteAllBytesAsync(gapFile, DateLineGapJpeg());
+        await File.WriteAllBytesAsync(Path.Combine(CloudsDir, "viirs_2026-11-09.jpg"), DateLineGapJpeg());
+        var handler = new SampleHttpHandler();
+        handler.Map(GibsCloudsFeed.UrlPrefix, SampleJpeg);
+        handler.Map(GibsCloudsFeed.RequestUri(new DateTime(2026, 11, 10)).ToString(), gapFile);
+        using var http = new FeedHttp(TestUa, handler);
+        var feed = new GibsCloudsFeed(http, CloudsDir, _clock, () => true, _log, Decode);
+        CloudImage? ready = null;
+        feed.ImageReady += (_, i) => ready = i;
+
+        await feed.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(new DateTime(2026, 11, 9), ready!.DateUtc);
+        Assert.Equal(await File.ReadAllBytesAsync(SampleJpeg), ready.Jpeg);
+    }
+
+    [Fact]
+    public async Task ASavedDayBeforeWithAGapIsShownIfItCannotBeDownloadedAgainAndReplacedLater()
+    {
+        var gapFile = Path.Combine(_root, "gap.jpg");
+        await File.WriteAllBytesAsync(gapFile, DateLineGapJpeg());
+        var saved = Path.Combine(CloudsDir, "viirs_2026-11-09.jpg");
+        await File.WriteAllBytesAsync(saved, DateLineGapJpeg());
+        var handler = new SampleHttpHandler();   // only yesterday answers: the day before is not found
+        handler.Map(GibsCloudsFeed.RequestUri(new DateTime(2026, 11, 10)).ToString(), gapFile);
+        using var http = new FeedHttp(TestUa, handler);
+        var feed = new GibsCloudsFeed(http, CloudsDir, _clock, () => true, _log, Decode);
+        var raised = new List<CloudImage>();
+        feed.ImageReady += (_, i) => raised.Add(i);
+
+        Assert.Equal(FeedRunResult.Ok, await feed.RunOnceAsync(CancellationToken.None));
+        Assert.Equal(new DateTime(2026, 11, 9), Assert.Single(raised).DateUtc);   // better than no clouds
+
+        handler.Map(GibsCloudsFeed.RequestUri(new DateTime(2026, 11, 9)).ToString(), SampleJpeg);
+        await feed.RunOnceAsync(CancellationToken.None);
+        Assert.Equal(2, raised.Count);   // the same day again, now whole
+        Assert.Equal(await File.ReadAllBytesAsync(SampleJpeg), raised[1].Jpeg);
+    }
+
+    [Fact]
     public async Task ACorruptCachedImageIsDownloadedAgain()
     {
         var file = Path.Combine(CloudsDir, "viirs_2026-11-10.jpg");
@@ -139,6 +222,28 @@ public sealed class GibsCloudsFeedTests : IDisposable
         _wanted = true;
         await feed.RunOnceAsync(CancellationToken.None);
         Assert.Equal(TimeSpan.FromHours(1), feed.Interval);
+    }
+
+    /// <summary>A bright world, black from 180°W to 170°W south of 10°N (2026-12-16's unfinished image looked like this).</summary>
+    private static byte[] DateLineGapJpeg()
+    {
+        const int w = 1024, h = 512;
+        var pixels = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 4;
+                double lat = 90 - (y + 0.5) / h * 180, lon = -180 + (x + 0.5) / w * 360;
+                byte v = (byte)(lon < -170 && lat < 10 ? 0 : 200);
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = v;
+                pixels[i + 3] = 255;
+            }
+        var source = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, w * 4);
+        var encoder = new JpegBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(source));
+        using var ms = new MemoryStream();
+        encoder.Save(ms);
+        return ms.ToArray();
     }
 
     private static byte[] MostlyBlackJpeg()

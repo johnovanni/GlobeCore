@@ -129,6 +129,50 @@ public sealed class CloudLayerTests
         Assert.Equal(1.0 / (w * 12), CloudLayer.BlackFraction(img), 9);
     }
 
+    [Fact]
+    public void WorstBlackBandFindsAGapAtTheDateLineThatTheOverallShareMisses()
+    {
+        // 2 pixels a degree. Black from 180°W to 175°W, from 10°N down: the day's last passes are not in yet.
+        int w = 720, h = 360;
+        var img = Bgra32Image.Create(w, h);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 4;
+                double lat = 90 - (y + 0.5) / h * 180;
+                byte v = (byte)(x < 10 && lat < 10 ? 0 : 200);
+                img.Pixels[i] = img.Pixels[i + 1] = img.Pixels[i + 2] = v;
+                img.Pixels[i + 3] = 255;
+            }
+        Assert.True(CloudLayer.BlackFraction(img) < 0.05, "overall " + CloudLayer.BlackFraction(img));
+        // In the first 2° slice, 70 of the 120 degrees of latitude counted (60°N to 60°S) are black.
+        Assert.Equal(70.0 / 120, CloudLayer.WorstBlackBand(img), 2);
+    }
+
+    [Fact]
+    public void WorstBlackBandIsLowForScatteredGaps()
+    {
+        // Narrow gaps between passes: one black pixel in every tenth row of every column.
+        int w = 720, h = 360;
+        var img = Bgra32Image.Create(w, h);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 4;
+                byte v = (byte)((y + x) % 10 == 0 ? 0 : 200);
+                img.Pixels[i] = img.Pixels[i + 1] = img.Pixels[i + 2] = v;
+                img.Pixels[i + 3] = 255;
+            }
+        Assert.InRange(CloudLayer.WorstBlackBand(img), 0.09, 0.11);
+    }
+
+    [Fact]
+    public void TheSampleHasNoBlackBand()
+    {
+        var (viirs, _, _) = Sample.Value;
+        Assert.True(CloudLayer.WorstBlackBand(viirs) < GibsCloudsFeed.MaxBlackBand, "band " + CloudLayer.WorstBlackBand(viirs));
+    }
+
     // The sample (2026-11-10) and the Blue Marble, decoded as the app does, built once for the sample tests.
     private static readonly Lazy<(Bgra32Image Viirs, Bgra32Image Base, Bgra32Image Clouds)> Sample = new(() =>
     {
